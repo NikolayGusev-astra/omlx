@@ -1496,6 +1496,16 @@ class PagedSSDCacheIndex:
             return list(self._index.values())
 
 
+@dataclass(frozen=True)
+class GDNCheckpointImport:
+    """Identity and integrity values from the source checkpoint."""
+
+    source_block_hash: bytes
+    cache_signature_digest: str
+    file_size: int
+    sha256: str
+
+
 @dataclass
 class GDNCheckpointMetadata:
     """Metadata for a durable GDN checkpoint sidecar.
@@ -2553,6 +2563,226 @@ class PagedSSDCacheManager(CacheManager):
         """Return the count of tracked main-KV and GDN-sidecar files."""
         return self._directory_index.count + self._gdn_sidecar_index.count
 
+    @contextlib.contextmanager
+    def _open_import(self, path: Path):
+        flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+        with contextlib.ExitStack() as folders:
+            parent = None
+            parts = path.parent.relative_to(self._cache_dir).parts
+            for name in (self._cache_dir, *parts):
+                parent = os.open(name, flags, dir_fd=parent)
+                folders.callback(os.close, parent)
+            fd = os.open(
+                path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
+            )
+        with os.fdopen(fd, "rb") as file:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("Not a regular cache file")
+            yield file, st
+
+    def _read_imported_block(
+        self, path: Path, file, st: os.stat_result, matches_slices
+    ) -> PagedSSDBlockMetadata:
+        arrays, metadata = mx.load(file, format="safetensors", return_metadata=True)
+        if (
+            metadata.get("omlx_cache_format_version") != "5"
+            or metadata.get("payload_layout") != self._payload_layout
+        ):
+            raise ValueError("Invalid split KV block format")
+        block = self._read_file_metadata(path, metadata=metadata, file_stat=st)
+        if block is None or not self._is_compatible_block(block):
+            raise ValueError("Incompatible KV block")
+        data = self._reconstruct_cache_data(
+            arrays, metadata, self._expected_num_layers, block.layer_cache_types
+        )
+        if data is None or not matches_slices(
+            data, block.token_count, block.layer_cache_types
+        ):
+            raise ValueError("Incomplete KV block")
+        return block
+
+    def _validate_imported_checkpoint(
+        self,
+        file,
+        checkpoint: GDNCheckpointMetadata,
+        digest: str,
+        arities: dict[int, int],
+    ) -> None:
+        if hashlib.file_digest(file, "sha256").hexdigest() != digest:
+            raise ValueError("Invalid checkpoint digest")
+        file.seek(0)
+        try:
+            arrays, metadata = mx.load(file, format="safetensors", return_metadata=True)
+            info = json.loads(metadata["layer_info"])
+        except (RuntimeError, KeyError, ValueError, TypeError) as exc:
+            raise ValueError("Unreadable checkpoint") from exc
+        if (
+            metadata.get("token_count") != str(checkpoint.token_count)
+            or metadata.get("num_layers") != str(self._expected_num_layers)
+            or metadata.get("gdn_sidecar_format_version", "1") not in {"1", "2"}
+            or not isinstance(info, list)
+            or len(info) != self._expected_num_layers
+            or len(arrays) != sum(arities.values())
+        ):
+            raise ValueError("Invalid checkpoint boundary or layout")
+        for i, layer in enumerate(info):
+            if not isinstance(layer, dict) or "sub_count" in layer:
+                raise ValueError("Invalid checkpoint layer")
+            if i not in arities:
+                if layer.get("has_state") != "false":
+                    raise ValueError("Unexpected attention state in checkpoint")
+                continue
+            count = arities[i]
+            if (
+                count < 2
+                or layer.get("class_name") not in ("ArraysCache", "SizedArraysCache")
+                or layer.get("has_state") != "true"
+                or layer.get("state_count") != str(count)
+            ):
+                raise ValueError("Invalid checkpoint recurrent layer")
+            for k in range(count):
+                tensor = arrays.get(f"layer_{i}_state_{k}")
+                if (
+                    tensor is None
+                    or not tensor.size
+                    or f"missing_{k}" in layer
+                    or f"zero_dim_{k}" in layer
+                    or f"state_{k}_storage_codec" in layer
+                    or (k == 1 and tensor.dtype != mx.float32)
+                ):
+                    raise ValueError("Invalid checkpoint state")
+        mx.eval(*arrays.values())
+
+    def _register_imported_gdn(
+        self,
+        hashes: tuple[bytes, ...],
+        source: GDNCheckpointImport,
+        arities: dict[int, int],
+        matches_slices,
+    ) -> int:
+        signature = self._expected_cache_signature()
+        if (
+            not hashes
+            or any(not isinstance(h, bytes) or len(h) != 32 for h in hashes)
+            or len(set(hashes)) != len(hashes)
+        ):
+            raise ValueError("Invalid KV block hashes")
+        digest = self._gdn_signature_digest(signature)
+        if (
+            source.source_block_hash != hashes[-1]
+            or source.cache_signature_digest != digest
+        ):
+            raise ValueError("Wrong checkpoint endpoint or signature")
+        with contextlib.ExitStack() as stack:
+            opened = {}
+            blocks = []
+            parent = None
+            for key in hashes:
+                path = self._get_file_path(key)
+                file, st = stack.enter_context(self._open_import(path))
+                opened[path] = st
+                block = self._read_imported_block(path, file, st, matches_slices)
+                if (
+                    block.block_hash != key
+                    or block.parent_hash != parent
+                    or block.token_count != self._expected_block_size
+                    or block.tail_terminal
+                    or block.cache_signature != signature
+                    or block.model_name != self._expected_model_name
+                    or block.num_layers != self._expected_num_layers
+                ):
+                    raise ValueError("Invalid KV block")
+                blocks.append(block)
+                parent = key
+            path = self._get_gdn_sidecar_path(hashes[-1], signature)
+            file, st = stack.enter_context(self._open_import(path))
+            opened[path] = st
+            if source.file_size != st.st_size:
+                raise ValueError("Invalid checkpoint size")
+            checkpoint = GDNCheckpointMetadata(
+                source_block_hash=hashes[-1],
+                cache_signature_digest=source.cache_signature_digest,
+                file_path=path,
+                file_size=st.st_size,
+                token_count=len(hashes) * self._expected_block_size,
+                model_name=self._expected_model_name,
+                block_size=self._expected_block_size,
+                created_at=st.st_ctime,
+                last_access=st.st_mtime,
+            )
+            self._validate_imported_checkpoint(file, checkpoint, source.sha256, arities)
+            return self._publish_import(blocks, checkpoint, signature, opened)
+
+    def _publish_import(
+        self,
+        blocks: list[PagedSSDBlockMetadata],
+        checkpoint: GDNCheckpointMetadata,
+        signature: str,
+        opened: dict[Path, os.stat_result],
+    ) -> int:
+        sidecars = self._gdn_sidecar_index
+        with self._lock, contextlib.ExitStack() as locks:
+            limit = self._get_effective_max_size()
+            locks.enter_context(self._hot_cache_lock)
+            locks.enter_context(self._pending_write_hashes_lock)
+            locks.enter_context(self._index._lock)
+            locks.enter_context(sidecars._lock)
+            if self._expected_cache_signature() != signature:
+                raise ValueError("Cache layout changed during registration")
+            if any(
+                b.block_hash in self._pending_write_hashes
+                or self._hot_cache.get(b.block_hash, {}).get("dirty")
+                for b in blocks
+            ):
+                raise ValueError("Pending KV write")
+            new = []
+            for block in blocks:
+                local = self._index.get(block.block_hash)
+                shared = self._directory_index.get(block.block_hash)
+                if local is None and shared is None:
+                    new.append(block)
+                    continue
+                for old in (local, shared):
+                    if old is None or old != replace(
+                        block, created_at=old.created_at, last_access=old.last_access
+                    ):
+                        raise ValueError("Conflicting KV block")
+            existing = sidecars.get(
+                checkpoint.source_block_hash, checkpoint.cache_signature_digest
+            )
+            if existing is not None and (
+                existing.file_path != checkpoint.file_path
+                or existing.file_size != checkpoint.file_size
+                or existing.model_name not in ("", checkpoint.model_name)
+                or existing.block_size not in (0, checkpoint.block_size)
+                or existing.token_count not in (0, checkpoint.token_count)
+            ):
+                raise ValueError("Conflicting checkpoint")
+            extra = sum(block.file_size for block in new)
+            if existing is None:
+                extra += checkpoint.file_size
+            if extra and self._tracked_ssd_size() + extra > limit:
+                raise ValueError("SSD cache budget exceeded")
+            with contextlib.ExitStack() as rollback:
+                for block in new:
+                    rollback.callback(self._index.remove, block.block_hash)
+                    self._index.add(block)
+                if existing is None:
+                    rollback.callback(sidecars.remove_key, checkpoint.key)
+                    sidecars.add(checkpoint)
+                for path, before in opened.items():
+                    with self._open_import(path) as (_, current):
+                        if (
+                            not os.path.samestat(before, current)
+                            or before.st_size != current.st_size
+                            or before.st_mtime_ns != current.st_mtime_ns
+                            or before.st_ctime_ns != current.st_ctime_ns
+                        ):
+                            raise ValueError("Cache file changed during registration")
+                rollback.pop_all()
+            return len(new)
+
     def _scan_existing_files(self) -> None:
         """Scan cache directory for existing files and build the compatible index.
 
@@ -3286,7 +3516,13 @@ class PagedSSDCacheManager(CacheManager):
             cachelist_subtypes=self._expected_cachelist_subtypes,
         )
 
-    def _read_file_metadata(self, file_path: Path) -> PagedSSDBlockMetadata | None:
+    def _read_file_metadata(
+        self,
+        file_path: Path,
+        *,
+        metadata: dict[str, str] | None = None,
+        file_stat: os.stat_result | None = None,
+    ) -> PagedSSDBlockMetadata | None:
         """
         Read metadata from an existing cache file.
 
@@ -3301,7 +3537,8 @@ class PagedSSDCacheManager(CacheManager):
 
         try:
             # Load just the metadata without loading tensors
-            _, metadata = mx.load(str(file_path), return_metadata=True)
+            if metadata is None:
+                _, metadata = mx.load(str(file_path), return_metadata=True)
 
             block_hash_hex = metadata.get("block_hash", "")
             if not block_hash_hex:
@@ -3326,7 +3563,8 @@ class PagedSSDCacheManager(CacheManager):
                 )
                 return None
 
-            file_stat = file_path.stat()
+            if file_stat is None:
+                file_stat = file_path.stat()
 
             # Parse cache type information if present
             layer_cache_types = None

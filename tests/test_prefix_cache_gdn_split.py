@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end tests for SSD-only GDN sidecars plus normal KV blocks."""
 
+import hashlib
+import shutil
+from contextlib import ExitStack
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import mlx.core as mx
@@ -8,7 +12,7 @@ import pytest
 
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
 from omlx.cache.paged_cache import BlockTable, CacheBlock, PagedCacheManager
-from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
+from omlx.cache.paged_ssd_cache import GDNCheckpointImport, PagedSSDCacheManager
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.scheduler import Scheduler, SchedulerConfig, _BoundarySnapshotProvider
 
@@ -57,6 +61,249 @@ def _block_hashes(prefix_cache, table):
         prefix_cache.paged_cache.allocated_blocks[block_id].block_hash
         for block_id in table.block_ids
     ]
+
+
+@pytest.fixture
+def imported_prefix(tmp_path):
+    with ExitStack() as stack:
+
+        def make_cache(root, hot_bytes=0):
+            paged = PagedCacheManager(
+                block_size=BLOCK_SIZE,
+                max_blocks=16,
+                initial_blocks=16,
+                model_name="hybrid-model",
+            )
+            ssd = PagedSSDCacheManager(
+                root,
+                1024**2,
+                hot_cache_max_bytes=hot_bytes,
+                expected_model_name=paged.model_name,
+                expected_num_layers=2,
+                expected_block_size=BLOCK_SIZE,
+                expected_layer_cache_types=LAYER_TYPES,
+                gdn_ssd_split_enabled=True,
+            )
+            stack.callback(ssd.close)
+            paged.set_paged_ssd_cache_manager(ssd)
+            store = BoundarySnapshotSSDStore(root, pending_max_bytes=1024**2)
+            stack.callback(store.shutdown)
+            prefix = BlockAwarePrefixCache(_HybridModel(), paged, ssd, True)
+            prefix.set_gdn_checkpoint_loader(store.load_file)
+            return prefix, store
+
+        source, store = make_cache(tmp_path / "source")
+        target, _ = make_cache(tmp_path / "target", hot_bytes=1024**2)
+        tokens = list(range(2 * BLOCK_SIZE))
+        for n in (BLOCK_SIZE, len(tokens)):
+            snapshot = _hybrid_extracted(n, float(n))
+            snapshot[0]["state"] = ()
+            assert store.save(
+                "source", n, [MagicMock()], lambda _, s=snapshot: (s, None)
+            )
+        writer = source.paged_ssd_cache
+        provider = _BoundarySnapshotProvider(
+            store, "source", [BLOCK_SIZE], {}, paged_ssd_manager=writer
+        )
+        table = source.store_cache(
+            "source",
+            tokens,
+            _hybrid_extracted(len(tokens), 8.0),
+            boundary_snapshots=provider,
+        )
+        hashes = _block_hashes(source, table)
+        assert len(hashes) == 2 and writer.wait_for_pending_writes(timeout=5)
+        reader = target.paged_ssd_cache
+        for key in hashes:
+            shutil.copyfile(writer._get_file_path(key), reader._get_file_path(key))
+        signature = writer._expected_cache_signature()
+        path = reader._get_gdn_sidecar_path(hashes[-1], signature)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(writer.get_gdn_checkpoint_file(hashes[-1], signature), path)
+        yield target, hashes, path, tokens
+
+
+def _descriptor(path):
+    return GDNCheckpointImport(
+        source_block_hash=bytes.fromhex(path.stem),
+        cache_signature_digest=path.parent.name,
+        file_size=path.stat().st_size,
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+
+
+def test_imported_prefix_restores_terminal_state_once(imported_prefix):
+    prefix, hashes, path, tokens = imported_prefix
+    source = _descriptor(path)
+    assert prefix.fetch_cache("cold", tokens) == (None, tokens)
+    assert prefix.register_imported_gdn(hashes, source) == 2
+    assert prefix.register_imported_gdn(hashes, source) == 0
+    assert prefix.paged_ssd_cache.gdn_sidecar_count == 1
+    table, remaining = prefix.fetch_cache("resume", tokens + [99])
+    assert remaining == [99]
+    restored = prefix.reconstruct_cache(table)
+    assert restored[0].keys_and_values()[0].shape[2] == len(tokens)
+    assert float(restored[1].cache[1][0, 0, 0, 0]) == 8.0
+
+
+def _rewrite(path, **metadata):
+    arrays, original = mx.load(str(path), return_metadata=True)
+    mx.eval(*arrays.values())
+    mx.save_safetensors(str(path), arrays, metadata=original | metadata)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"parent_hash": ""},
+        {"block_hash": "00" * 32},
+        {"token_count": "3"},
+        {"tail_terminal": "1"},
+        {"cache_signature": ""},
+        {"omlx_cache_format_version": "3"},
+        {"payload_layout": "embedded"},
+        {"model_name": ""},
+        {"num_layers": "0"},
+    ],
+)
+def test_imported_prefix_requires_full_chain(imported_prefix, change):
+    prefix, hashes, path, _ = imported_prefix
+    ssd = prefix.paged_ssd_cache
+    _rewrite(ssd._get_file_path(hashes[-1]), **change)
+    with pytest.raises(ValueError, match="KV block"):
+        prefix.register_imported_gdn(hashes, _descriptor(path))
+    assert ssd._tracked_ssd_size() == 0
+
+
+@pytest.mark.parametrize(
+    "case", ["digest", "boundary", "dtype", "missing", "arity", "precision", "codec"]
+)
+def test_imported_prefix_requires_native_checkpoint(imported_prefix, case):
+    prefix, hashes, path, _ = imported_prefix
+    ssd = prefix.paged_ssd_cache
+    arrays, metadata = mx.load(str(path), return_metadata=True)
+    mx.eval(*arrays.values())
+    if case == "boundary":
+        metadata["token_count"] = str(BLOCK_SIZE)
+    elif case == "dtype":
+        arrays["layer_1_state_1"] = arrays["layer_1_state_1"].astype(mx.bfloat16)
+    elif case == "missing":
+        del arrays["layer_1_state_0"]
+    elif case == "arity":
+        prefix._arrays_state_arities[1] = 4
+    elif case == "precision":
+        ssd._gdn_sidecar_state_dtype = "bf16"
+    elif case == "codec":
+        metadata["gdn_sidecar_format_version"] = "99"
+    mx.save_safetensors(str(path), arrays, metadata=metadata)
+    source = _descriptor(path)
+    if case == "digest":
+        source = replace(source, sha256="0" * 64)
+    with pytest.raises(ValueError, match="checkpoint"):
+        prefix.register_imported_gdn(hashes, source)
+    assert ssd._tracked_ssd_size() == 0
+
+
+@pytest.mark.parametrize("case", ["budget", "pending", "shared", "existing", "failure"])
+def test_imported_prefix_is_atomic(imported_prefix, case, monkeypatch):
+    prefix, hashes, path, _ = imported_prefix
+    ssd = prefix.paged_ssd_cache
+    first = ssd._read_file_metadata(ssd._get_file_path(hashes[0]))
+    ssd._index.add(first)
+    if case == "budget":
+        ssd._max_size = first.file_size + path.stat().st_size
+    elif case == "pending":
+        ssd._pending_write_hashes.add(hashes[-1])
+    elif case == "shared":
+        ssd._directory_index.get(hashes[0]).file_size += 1
+    elif case == "existing":
+        first.parent_hash = hashes[-1]
+    else:
+        publish = ssd._gdn_sidecar_index.add
+
+        def fail_after_publish(entry):
+            publish(entry)
+            raise OSError("index write failed")
+
+        monkeypatch.setattr(ssd._gdn_sidecar_index, "add", fail_after_publish)
+    before = ssd._tracked_ssd_size()
+    with pytest.raises(OSError if case == "failure" else ValueError):
+        prefix.register_imported_gdn(hashes, _descriptor(path))
+    assert ssd._tracked_ssd_size() == before
+    assert ssd.get_block_metadata(hashes[0]) is first
+    assert ssd.get_block_metadata(hashes[1]) is None
+    assert ssd.gdn_sidecar_count == 0 and path.is_file()
+
+
+@pytest.mark.parametrize("case", ["kv", "checkpoint", "symlink", "parent-link"])
+def test_imported_prefix_rejects_replaced_files(imported_prefix, case, monkeypatch):
+    prefix, hashes, path, _ = imported_prefix
+    ssd = prefix.paged_ssd_cache
+    source = _descriptor(path)
+    if case in ("symlink", "parent-link"):
+        link = path if case == "symlink" else path.parent
+        link.symlink_to(link.rename(link.with_suffix(".moved")))
+    else:
+        publish = ssd._gdn_sidecar_index.add
+        victim = path if case == "checkpoint" else ssd._get_file_path(hashes[0])
+
+        def replace_file(entry):
+            publish(entry)
+            copy = victim.with_suffix(".copy")
+            shutil.copyfile(victim, copy)
+            copy.replace(victim)
+
+        monkeypatch.setattr(ssd._gdn_sidecar_index, "add", replace_file)
+    with pytest.raises((OSError, ValueError)):
+        prefix.register_imported_gdn(hashes, source)
+    assert ssd._tracked_ssd_size() == 0
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_imported_prefix_rejects_incomplete_attention(imported_prefix, missing):
+    prefix, hashes, path, _ = imported_prefix
+    ssd = prefix.paged_ssd_cache
+    block = ssd._get_file_path(hashes[-1])
+    arrays, metadata = mx.load(str(block), return_metadata=True)
+    mx.eval(*arrays.values())
+    if missing:
+        del arrays["layer_0_state_1"]
+    else:
+        arrays["layer_0_state_1"] = arrays["layer_0_state_1"][:, :, :-1, :]
+    mx.save_safetensors(str(block), arrays, metadata=metadata)
+    with pytest.raises(ValueError, match="KV block"):
+        prefix.register_imported_gdn(hashes, _descriptor(path))
+    assert ssd._tracked_ssd_size() == 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"source_block_hash": bytes(32)},
+        {"cache_signature_digest": "0" * 64},
+        {"file_size": 1},
+    ],
+)
+def test_imported_prefix_binds_source_checkpoint(imported_prefix, change):
+    prefix, hashes, path, _ = imported_prefix
+    with pytest.raises(ValueError, match="checkpoint"):
+        prefix.register_imported_gdn(hashes, replace(_descriptor(path), **change))
+    assert prefix.paged_ssd_cache._tracked_ssd_size() == 0
+
+
+def test_imported_prefix_does_not_shadow_dirty_kv(imported_prefix):
+    prefix, hashes, path, _ = imported_prefix
+    ssd = prefix.paged_ssd_cache
+    assert ssd.save_block(
+        hashes[0],
+        [layer["state"] for layer in _hybrid_extracted(BLOCK_SIZE, 1.0)],
+        BLOCK_SIZE,
+        model_name=prefix.paged_cache.model_name,
+        layer_cache_types=LAYER_TYPES,
+    )
+    with pytest.raises(ValueError, match="Pending KV write"):
+        prefix.register_imported_gdn(hashes, _descriptor(path))
+    assert ssd._tracked_ssd_size() == 0
 
 
 def test_unsupported_gdn_layout_logs_embedded_fallback_once(tmp_path, caplog):

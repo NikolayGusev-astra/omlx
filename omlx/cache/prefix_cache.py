@@ -49,6 +49,7 @@ from .paged_ssd_cache import (
     _PM_BOUNDARY_SUB_CLASSES,
     _PM_SLICEABLE_SUB_CLASSES,
     _QSA_QUANTIZED_CACHE_TYPES,
+    GDNCheckpointImport,
     PagedSSDCacheManager,
     _validate_affine_meta,
 )
@@ -382,6 +383,46 @@ class BlockAwarePrefixCache(CacheManager):
         self._gdn_checkpoint_walkbacks = 0
         self._last_gdn_restore: dict[str, Any] | None = None
         self._gdn_dequantization_counter: Callable[[], int] | None = None
+
+    def register_imported_gdn(
+        self, block_hashes: list[bytes], checkpoint: GDNCheckpointImport
+    ) -> int:
+        """Index full blocks in root order and their terminal FP32 checkpoint.
+
+        The caller supplies trusted source metadata and complete files in the
+        native SSD layout. Return the number of newly indexed KV blocks.
+        """
+        ssd = self.paged_ssd_cache
+        if ssd is None or ssd._cache_dir is None or ssd._hot_cache_only:
+            raise ValueError("Missing SSD cache")
+        types = ssd._expected_layer_cache_types
+        if (
+            not types
+            or not self._gdn_split_layout_supported(types)
+            or not ssd._gdn_ssd_split_enabled
+            or ssd._gdn_sidecar_state_dtype != "fp32"
+            or self._gdn_checkpoint_loader is None
+            or not ssd._expected_model_name
+            or ssd._expected_model_name != self.paged_cache.model_name
+            or ssd._expected_block_size != self.block_size
+            or ssd._expected_num_layers != len(types)
+            or len(types) != self.expected_num_layers
+        ):
+            raise ValueError("Incompatible checkpoint layout")
+        recurrent = {
+            i
+            for i, name in enumerate(types)
+            if CacheTypeRegistry.is_arrays_family(name)
+        }
+        arities = self._arrays_state_arities
+        if recurrent != arities.keys() or len(recurrent) == len(types):
+            raise ValueError("Unknown checkpoint layout")
+        return ssd._register_imported_gdn(
+            tuple(block_hashes),
+            checkpoint,
+            arities,
+            self._block_token_count_matches_slices,
+        )
 
     def set_gdn_checkpoint_loader(
         self,
